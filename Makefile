@@ -1,14 +1,9 @@
-UNAME    := $(shell uname)
-SRC_DIR  := src
-PI_HOST  := ananda@raspberrypi.local
-BINARY   := webcam
-IMAGE    := webcam-dev
-
-ifeq ($(UNAME), Darwin)
-    BUILD_DIR := build-mac
-else
-    BUILD_DIR := build
-endif
+SRC_DIR   := src
+PI_HOST   := ananda@raspberrypi.local
+BINARY    := webcam
+IMAGE     := webcam-dev
+BUILD_DIR := build
+CONTAINER ?= container
 
 .PHONY: all clean rebuild image pi deploy run
 
@@ -23,10 +18,10 @@ clean:
 rebuild: clean all
 
 image:
-	container build --tag $(IMAGE) .
+	$(CONTAINER) build --tag $(IMAGE) .
 
 pi:
-	container run --rm -v "$(PWD)":/project $(IMAGE) sh -c "mkdir -p build && cd build && cmake -DCMAKE_BUILD_TYPE=Release ../src && cmake --build . 2>&1 | grep -v gmake"
+	$(CONTAINER) run --rm -v "$(PWD)":/project $(IMAGE) sh -c "mkdir -p build && cd build && cmake -DCMAKE_BUILD_TYPE=Release ../src && cmake --build . 2>&1 | grep -v gmake"
 
 deploy:
 	scp ./build/$(BINARY) $(PI_HOST):~

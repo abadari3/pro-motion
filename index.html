@@ -2,12 +2,14 @@
 <html>
 <head>
   <style>
-    body { margin: 0; background: #000; display: flex; justify-content: center; align-items: center; height: 100vh; }
-    canvas { display: block; }
+    body { margin: 0; background: #000; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; }
+    video { display: block; max-width: 100%; max-height: 100vh; }
+    canvas { display: none; }
   </style>
 </head>
 <body>
   <canvas id="c"></canvas>
+  <video id="v" autoplay muted playsinline controls></video>
   <script>
     // Standard MJPEG Huffman table (JPEG spec Annex K.3).
     // UVC webcams omit DHT segments; Safari refuses to decode without them.
@@ -43,48 +45,179 @@
       0xF9, 0xFA
     ]);
 
-    function patchMjpeg(buffer) {
-      const src = new Uint8Array(buffer);
+    // Walk JPEG segments looking for DHT (FFC4) before SOS (FFDA).
+    function hasDHT(src) {
+      let i = 2; // skip SOI
+      while (i + 1 < src.length) {
+        if (src[i] !== 0xFF) return false;
+        const m = src[i + 1];
+        if (m === 0xDA) return false;          // SOS reached, no DHT before it
+        if (m === 0xC4) return true;           // DHT
+        if (m === 0xD9) return false;          // EOI
+        // Standalone markers: SOI, RSTn — no length field
+        if (m === 0xD8 || (m >= 0xD0 && m <= 0xD7)) { i += 2; continue; }
+        if (i + 3 >= src.length) return false;
+        const len = (src[i + 2] << 8) | src[i + 3];
+        i += 2 + len;
+      }
+      return false;
+    }
+
+    // Allocate a fresh Uint8Array per frame. We previously reused a single buffer,
+    // but Safari over HTTPS rejects the Blob URL with "access control checks" when
+    // the underlying ArrayBuffer is shared across frames or aliased to the
+    // WebSocket message buffer. A fresh copy gives the Blob a private ArrayBuffer.
+    function patchMjpeg(src) {
+      if (hasDHT(src)) return new Uint8Array(src);
       const out = new Uint8Array(src.length + DHT.length);
-      out.set(src.subarray(0, 2), 0);              // SOI
-      out.set(DHT, 2);                              // injected Huffman tables
-      out.set(src.subarray(2), 2 + DHT.length);     // rest of frame
+      out.set(src.subarray(0, 2), 0);
+      out.set(DHT, 2);
+      out.set(src.subarray(2), 2 + DHT.length);
       return out;
     }
 
     const canvas = document.getElementById('c');
     const ctx = canvas.getContext('2d');
-    const ws = new WebSocket('ws://100.120.210.87:8765');
+    const video = document.getElementById('v');
+    // The Pi's C++ server hosts both this HTML and the WebSocket on the same port,
+    // so by default we connect back to wherever the page came from. The ?host=
+    // query param overrides it for testing from a local web server.
+    const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const wsHost = new URLSearchParams(location.search).get('host') || location.host;
+    const ws = new WebSocket(`${wsProto}://${wsHost}/`);
     ws.binaryType = 'arraybuffer';
 
-    let latestFrame = null;
+    // Web Audio: PCM s16le mono @ 48kHz. Producer (this thread) pushes samples into
+    // a ring buffer owned by an AudioWorkletProcessor running on the audio thread.
+    // The worklet runs a P-controller on buffer occupancy: if the ring fills above
+    // target, samples are read slightly faster (rate > 1.0); if it drains, slower.
+    // Linear interpolation lets the read position be fractional. This eats clock
+    // drift between Pi and Mac at the cost of a sub-0.5% pitch shift (inaudible).
+    const audioCtx = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
+    const audioDest = audioCtx.createMediaStreamDestination();
+    // First user interaction: resume the AudioContext (Safari starts it suspended)
+    // and unmute the video element (browsers force muted=true for autoplay).
+    document.addEventListener('pointerdown', () => {
+      audioCtx.resume();
+      video.muted = false;
+    }, { once: true });
+
+    const workletCode = `
+      class StreamProcessor extends AudioWorkletProcessor {
+        constructor(opts) {
+          super();
+          const o = opts.processorOptions;
+          this.size   = o.bufferSize;
+          this.ring   = new Float32Array(this.size);
+          this.read   = 0;          // fractional read position
+          this.write  = 0;          // integer write position
+          this.target = o.targetSamples;
+          this.port.onmessage = (e) => {
+            const d = e.data;
+            const rem = this.size - this.write;
+            if (d.length <= rem) {
+              this.ring.set(d, this.write);
+              this.write = (this.write + d.length) % this.size;
+            } else {
+              this.ring.set(d.subarray(0, rem), this.write);
+              this.ring.set(d.subarray(rem), 0);
+              this.write = d.length - rem;
+            }
+          };
+        }
+        process(_in, outputs) {
+          const out = outputs[0][0];
+          const len = out.length;
+          const r = Math.floor(this.read);
+          const avail = (this.write - r + this.size) % this.size;
+
+          // Underrun: not enough samples for one block. Emit silence and hold position.
+          if (avail < len + 2) { out.fill(0); return true; }
+
+          // Closed-loop rate control around target buffer occupancy.
+          const err  = (avail - this.target) / this.target;
+          const rate = 1 + Math.max(-0.005, Math.min(0.005, err * 0.05));
+
+          for (let i = 0; i < len; i++) {
+            const idx  = Math.floor(this.read);
+            const frac = this.read - idx;
+            const a = this.ring[idx % this.size];
+            const b = this.ring[(idx + 1) % this.size];
+            out[i] = a + (b - a) * frac;
+            this.read += rate;
+            if (this.read >= this.size) this.read -= this.size;
+          }
+          return true;
+        }
+      }
+      registerProcessor('stream-processor', StreamProcessor);
+    `;
+
+    let workletNode = null;
+    let audioChunksReceived = 0;
+    (async () => {
+      try {
+        const url = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
+        await audioCtx.audioWorklet.addModule(url);
+        workletNode = new AudioWorkletNode(audioCtx, 'stream-processor', {
+          processorOptions: {
+            bufferSize:    48000,        // 1s of headroom
+            targetSamples: 48 * 60,      // 60ms target latency
+          },
+        });
+        workletNode.connect(audioDest);
+        console.log('[audio] worklet ready');
+      } catch (err) {
+        console.error('[audio] worklet setup failed:', err);
+      }
+    })();
+
+    function handleAudio(buffer) {
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      if (!workletNode) return;
+      audioChunksReceived++;
+      if (audioChunksReceived === 1) console.log('[audio] first chunk received,', buffer.byteLength, 'bytes');
+      const pcm = new Int16Array(buffer);
+      const f32 = new Float32Array(pcm.length);
+      for (let i = 0; i < pcm.length; i++) f32[i] = pcm[i] / 32768;
+      workletNode.port.postMessage(f32, [f32.buffer]);
+    }
+
     let decoding = false;
     let sizeSet = false;
 
-    ws.onmessage = ({ data }) => {
+    function handleVideo(src) {
       if (decoding) return;
       decoding = true;
-
-      const patched = patchMjpeg(data);
+      const patched = patchMjpeg(src);
       createImageBitmap(new Blob([patched], { type: 'image/jpeg' }))
         .then(bmp => {
           if (!sizeSet) {
             canvas.width  = bmp.width;
             canvas.height = bmp.height;
+            const stream = new MediaStream([
+              ...canvas.captureStream().getVideoTracks(),
+              ...audioDest.stream.getAudioTracks(),
+            ]);
+            video.srcObject = stream;
+            video.play().catch(() => {});
             sizeSet = true;
           }
-          latestFrame?.close();
-          latestFrame = bmp;
+          ctx.drawImage(bmp, 0, 0);
+          bmp.close();
           decoding = false;
         })
         .catch(() => { decoding = false; });
-    };
-
-    function render() {
-      if (latestFrame) ctx.drawImage(latestFrame, 0, 0);
-      requestAnimationFrame(render);
     }
-    requestAnimationFrame(render);
+
+    ws.onmessage = ({ data }) => {
+      const type = new Uint8Array(data, 0, 1)[0];
+      if (type === 0x00) {
+        handleVideo(new Uint8Array(data, 1));     // zero-copy view
+      } else if (type === 0x01) {
+        handleAudio(data.slice(1));               // copy for Int16Array alignment
+      }
+    };
   </script>
 </body>
 </html>
